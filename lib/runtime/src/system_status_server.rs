@@ -960,11 +960,24 @@ async fn engine_route_handler(
         }
         Err(e) => {
             tracing::error!("Engine route handler error for /engine/{}: {}", path, e);
+            use crate::error::{DynamoError, ErrorClass};
+            let typed = e.downcast_ref::<DynamoError>();
+            let status = match typed.map(DynamoError::class) {
+                Some(ErrorClass::InvalidRequest) => StatusCode::BAD_REQUEST,
+                Some(ErrorClass::Conflict) => StatusCode::CONFLICT,
+                Some(ErrorClass::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
+                Some(ErrorClass::DeadlineExceeded) => StatusCode::GATEWAY_TIMEOUT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            let message = typed
+                .and_then(DynamoError::public_message)
+                .map(str::to_owned)
+                .unwrap_or_else(|| e.to_string());
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                status,
                 json!({
                     "error": "Handler error",
-                    "message": format!("{}", e)
+                    "message": message
                 })
                 .to_string(),
             )
@@ -978,6 +991,66 @@ async fn engine_route_handler(
 mod tests {
     use super::*;
     use crate::utils::ip_resolver::test_support::StubResolver;
+
+    #[tokio::test]
+    async fn engine_route_errors_preserve_semantic_status_and_reason() {
+        use crate::error::{DynamoError, ErrorClass};
+        let runtime = crate::Runtime::from_current().unwrap();
+        let drt = crate::DistributedRuntime::new(
+            runtime.clone(),
+            crate::distributed::DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let state = Arc::new(SystemStatusState::new(Arc::new(drt.clone()), None).unwrap());
+        for (class, expected) in [
+            (ErrorClass::InvalidRequest, 400),
+            (ErrorClass::Conflict, 409),
+            (ErrorClass::Unavailable, 503),
+            (ErrorClass::DeadlineExceeded, 504),
+            (ErrorClass::Internal, 500),
+        ] {
+            drt.engine_routes().register(
+                "admission/admit",
+                Arc::new(move |_| {
+                    Box::pin(async move {
+                        Err(anyhow::Error::new(
+                            DynamoError::builder()
+                                .class(class)
+                                .public_message("admission rejected")
+                                .build(),
+                        )
+                        .context("callback context"))
+                    })
+                }),
+            );
+            let response = engine_route_handler(
+                state.clone(),
+                Path("admission/admit".into()),
+                Bytes::from("{}"),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status().as_u16(), expected);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["message"], "admission rejected");
+        }
+        // An untyped internal failure must not become a conflict by matching its text.
+        drt.engine_routes().register(
+            "admission/admit",
+            Arc::new(|_| Box::pin(async { anyhow::bail!("sidecar session mismatch") })),
+        );
+        let response =
+            engine_route_handler(state, Path("admission/admit".into()), Bytes::from("{}"))
+                .await
+                .into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        runtime.shutdown();
+    }
+
     use tokio::time::Duration;
 
     /// Engine callback whose renders block until the test releases them, and

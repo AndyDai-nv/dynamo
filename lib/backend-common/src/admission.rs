@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use dynamo_runtime::component::Endpoint;
 use dynamo_runtime::engine_routes::EngineRouteCallback;
+use dynamo_runtime::error::{DynamoError, ErrorClass};
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +21,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::serving::{EngineServingState, EngineServingStates};
 use crate::worker::EngineKind;
+
+fn rejection(class: ErrorClass, message: impl Into<String>) -> DynamoError {
+    let message = message.into();
+    DynamoError::builder()
+        .class(class)
+        .message(message.clone())
+        .public_message(message)
+        .build()
+}
 
 /// An approval is scoped to one engine, policy version and uninterrupted state
 /// subscription. Engines must change observation_epoch after any stream loss.
@@ -135,19 +145,28 @@ impl ControllerAdmission {
         let mut state = self.state.lock().unwrap();
         anyhow::ensure!(
             command.session == state.session,
-            "sidecar session mismatch; read status again"
+            rejection(
+                ErrorClass::Conflict,
+                "sidecar session mismatch; read status again"
+            )
         );
-        anyhow::ensure!(command.revision > 0, "revision must be positive");
+        anyhow::ensure!(
+            command.revision > 0,
+            rejection(ErrorClass::InvalidRequest, "revision must be positive")
+        );
         if command.revision == state.revision {
             anyhow::ensure!(
                 state.last.as_ref() == Some(&(admit, command.clone())),
-                "conflicting command at the same revision"
+                rejection(
+                    ErrorClass::Conflict,
+                    "conflicting command at the same revision"
+                )
             );
             return Ok(false); // Exact retry reports status; never resurrects a revoked grant.
         }
         anyhow::ensure!(
             command.revision > state.revision,
-            "stale admission revision"
+            rejection(ErrorClass::Conflict, "stale admission revision")
         );
         state.revision = command.revision;
         state.last = Some((admit, command.clone()));
@@ -182,32 +201,43 @@ impl ControllerAdmission {
                     if operation == "status" {
                         anyhow::ensure!(
                             body.as_object().is_some_and(|v| v.is_empty()),
-                            "status body must be an empty object"
+                            rejection(
+                                ErrorClass::InvalidRequest,
+                                "status body must be an empty object"
+                            )
                         );
                         return Ok(
                             gate.status(observations.borrow().as_ref(), shutdown.is_cancelled())
                         );
                     }
-                    let command: Mutation = serde_json::from_value(body)?;
+                    let command: Mutation = serde_json::from_value(body).map_err(|error| {
+                        rejection(ErrorClass::InvalidRequest, error.to_string())
+                    })?;
                     let admit = operation == "admit";
                     anyhow::ensure!(
                         admit == command.expected.is_some(),
-                        "admit requires expected identity; withdraw must omit it"
+                        rejection(
+                            ErrorClass::InvalidRequest,
+                            "admit requires expected identity; withdraw must omit it"
+                        )
                     );
                     if let Some(identity) = &command.expected {
                         anyhow::ensure!(
                             identity.engine_instance_id != 0
                                 && identity.observation_epoch != 0
                                 && !identity.weight_version.trim().is_empty(),
-                            "invalid expected identity"
+                            rejection(ErrorClass::InvalidRequest, "invalid expected identity")
                         );
                     }
                     let _guard = tokio::select! {
                         biased;
-                        _ = shutdown.cancelled() => anyhow::bail!("worker is shutting down"),
+                        _ = shutdown.cancelled() => anyhow::bail!(rejection(ErrorClass::Unavailable, "worker is shutting down")),
                         guard = mutation.lock() => guard,
                     };
-                    anyhow::ensure!(!shutdown.is_cancelled(), "worker is shutting down");
+                    anyhow::ensure!(
+                        !shutdown.is_cancelled(),
+                        rejection(ErrorClass::Unavailable, "worker is shutting down")
+                    );
                     if gate.begin(admit, &command)?
                         && let Some(expected) = &command.expected
                     {
@@ -220,12 +250,21 @@ impl ControllerAdmission {
                                         .and_then(AdmissionIdentity::from_observation)
                                         .as_ref()
                                         == Some(expected),
-                                "engine observation is not ready or does not match expected identity"
+                                rejection(
+                                    ErrorClass::Conflict,
+                                    "engine observation is not ready or does not match expected identity"
+                                )
                             );
                             engine
                                 .verify_serving_admission(expected)
                                 .await
-                                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                                .map_err(|error| match error.class() {
+                                    ErrorClass::InvalidRequest => rejection(
+                                        ErrorClass::Conflict,
+                                        "live engine identity/version mismatch",
+                                    ),
+                                    _ => error,
+                                })?;
                             let latest = observations.borrow().clone();
                             anyhow::ensure!(
                                 latest.as_ref().is_some_and(|s| s.ready)
@@ -234,15 +273,18 @@ impl ControllerAdmission {
                                         .and_then(AdmissionIdentity::from_observation)
                                         .as_ref()
                                         == Some(expected),
-                                "engine changed during admission verification"
+                                rejection(
+                                    ErrorClass::Conflict,
+                                    "engine changed during admission verification"
+                                )
                             );
                             anyhow::Ok(())
                         };
                         let result = tokio::select! {
                             biased;
-                            _ = shutdown.cancelled() => Err(anyhow::anyhow!("worker is shutting down")),
+                            _ = shutdown.cancelled() => Err(anyhow::Error::new(rejection(ErrorClass::Unavailable, "worker is shutting down"))),
                             result = tokio::time::timeout(Duration::from_secs(10), verification) => {
-                                result.unwrap_or_else(|_| Err(anyhow::anyhow!("admission verification timed out")))
+                                result.unwrap_or_else(|_| Err(anyhow::Error::new(rejection(ErrorClass::DeadlineExceeded, "admission verification timed out"))))
                             }
                         };
                         match result {
@@ -267,9 +309,7 @@ impl ControllerAdmission {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        DynamoError, EngineConfig, GenerateContext, LLMEngine, LLMEngineOutput, PreprocessedRequest,
-    };
+    use crate::{EngineConfig, GenerateContext, LLMEngine, LLMEngineOutput, PreprocessedRequest};
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
         discovery::DiscoveryQuery,
@@ -282,6 +322,7 @@ mod tests {
 
     struct Engine {
         fail: AtomicBool,
+        internal_failure: AtomicBool,
         block: AtomicBool,
         entered: tokio::sync::Notify,
     }
@@ -307,6 +348,9 @@ mod tests {
             self.entered.notify_one();
             if self.block.load(Ordering::Relaxed) {
                 std::future::pending::<()>().await;
+            }
+            if self.internal_failure.load(Ordering::Relaxed) {
+                return Err(DynamoError::msg("verification engine failed"));
             }
             if self.fail.load(Ordering::Relaxed) {
                 return Err(DynamoError::builder()
@@ -380,6 +424,7 @@ mod tests {
         let gate = ControllerAdmission::new(&endpoint);
         let engine = Arc::new(Engine {
             fail: AtomicBool::new(false),
+            internal_failure: AtomicBool::new(false),
             block: AtomicBool::new(false),
             entered: tokio::sync::Notify::new(),
         });
@@ -492,6 +537,122 @@ mod tests {
         assert_eq!(status(json!({})).await.unwrap()["shutting_down"], true);
         assert_eq!(count(&endpoint).await, 0);
         started.shutdown().await.unwrap();
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn protocol_rejections_are_typed_without_changing_revision_or_grants() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("admission_errors")
+            .unwrap()
+            .component("backend")
+            .unwrap()
+            .endpoint("generate");
+        let gate = ControllerAdmission::new(&endpoint);
+        let engine = Arc::new(Engine {
+            fail: AtomicBool::new(false),
+            internal_failure: AtomicBool::new(false),
+            block: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+        });
+        let (observed, rx) = watch::channel(Some(observation()));
+        let shutdown = CancellationToken::new();
+        gate.register_routes(
+            &endpoint,
+            EngineKind::Llm(engine.clone()),
+            rx,
+            Arc::new(tokio::sync::Mutex::new(())),
+            shutdown.clone(),
+        );
+        let routes = drt.engine_routes();
+        let admit = routes.get("admission/admit").unwrap();
+        let withdraw = routes.get("admission/withdraw").unwrap();
+        let status = routes.get("admission/status").unwrap();
+        let session = status(json!({})).await.unwrap()["session"].clone();
+        let identity = AdmissionIdentity::from_observation(&observation()).unwrap();
+        for (operation, command, class) in [
+            (status, json!({"unexpected": 1}), ErrorClass::InvalidRequest),
+            (admit.clone(), json!({}), ErrorClass::InvalidRequest),
+            (
+                admit.clone(),
+                json!({"session": session, "revision": 0, "expected": identity}),
+                ErrorClass::InvalidRequest,
+            ),
+            (
+                admit.clone(),
+                json!({"session": "old-sidecar", "revision": 1, "expected": identity}),
+                ErrorClass::Conflict,
+            ),
+            (
+                admit.clone(),
+                json!({"session": session, "revision": 1, "expected": {"engine_instance_id":0, "observation_epoch":1, "weight_version":"17"}}),
+                ErrorClass::InvalidRequest,
+            ),
+            (
+                withdraw.clone(),
+                json!({"session": session, "revision": 1, "expected": identity}),
+                ErrorClass::InvalidRequest,
+            ),
+        ] {
+            let error = operation(command).await.unwrap_err();
+            let typed = error.downcast_ref::<DynamoError>().unwrap();
+            assert_eq!(typed.class(), class);
+            assert!(typed.public_message().is_some());
+            assert_eq!(gate.status(None, false)["revision"], 0);
+        }
+        withdraw(json!({"session": session, "revision": 2}))
+            .await
+            .unwrap();
+        for revision in [1, 2] {
+            let error =
+                admit(json!({"session": session, "revision": revision, "expected": identity}))
+                    .await
+                    .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<DynamoError>().unwrap().class(),
+                ErrorClass::Conflict
+            );
+        }
+        engine.fail.store(true, Ordering::Relaxed);
+        let error = admit(json!({"session": session, "revision": 3, "expected": identity}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<DynamoError>().unwrap().class(),
+            ErrorClass::Conflict
+        );
+        assert_eq!(gate.status(None, false)["admitted"], false);
+        engine.fail.store(false, Ordering::Relaxed);
+        engine.internal_failure.store(true, Ordering::Relaxed);
+        let error = admit(json!({"session": session, "revision": 4, "expected": identity}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<DynamoError>().unwrap().class(),
+            ErrorClass::Internal
+        );
+        assert_eq!(gate.status(None, false)["admitted"], false);
+        engine.internal_failure.store(false, Ordering::Relaxed);
+        observed.send_replace(None);
+        let error = admit(json!({"session": session, "revision": 5, "expected": identity}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<DynamoError>().unwrap().class(),
+            ErrorClass::Conflict
+        );
+        shutdown.cancel();
+        let error = withdraw(json!({"session": session, "revision": 6}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<DynamoError>().unwrap().class(),
+            ErrorClass::Unavailable
+        );
         runtime.shutdown();
     }
 
